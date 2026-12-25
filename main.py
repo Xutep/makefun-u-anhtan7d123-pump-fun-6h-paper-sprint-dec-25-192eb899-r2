@@ -20,6 +20,8 @@ LOOSE_ENTRY_MIN_RESERVE = 1_200_000_000
 ENTRY_WINDOW = 750
 BASE_ENTRY_MIN_BUYERS = 6
 LOOSE_ENTRY_MIN_BUYERS = 4
+ENTRY_MIN_FLOW_LAMPORTS = 800_000_000
+RELAXED_MIN_FLOW_LAMPORTS = 400_000_000
 BASE_ENTRY_MIN_MOMENTUM_BPS = 600
 LOOSE_ENTRY_MIN_MOMENTUM_BPS = 300
 ENTRY_MAX_MOMENTUM_BPS = 25_000
@@ -31,6 +33,8 @@ EXIT_TP_BPS = 6000
 EXIT_SL_BPS = -1800
 TRAIL_ARM_BPS = 3000
 TRAIL_DROP_BPS = 1500
+TRAIL_TIGHT_ARM_BPS = 8000
+TRAIL_TIGHT_DROP_BPS = 1000
 TIME_STOP_SLOTS = 3600
 TIME_STOP_MIN_RETURN_BPS = 1000
 HARD_EXIT_SLOTS = 9000
@@ -253,7 +257,8 @@ def _entry_score(track, curve, loose):
     sell_quote = track["sell_quote"]
     buyer_count = len(track["buyers"])
     seller_count = len(track["sellers"])
-    if buy_quote <= 0 or sell_quote * 100 > buy_quote * max_sell_percent:
+    min_flow = RELAXED_MIN_FLOW_LAMPORTS if loose else ENTRY_MIN_FLOW_LAMPORTS
+    if buy_quote < min_flow or sell_quote * 100 > buy_quote * max_sell_percent:
         return None
     if buy_quote <= sell_quote:
         return None
@@ -334,7 +339,12 @@ def _exit_reason(track, position, curve, slot, price):
         return "take_profit"
     if return_bps <= EXIT_SL_BPS:
         return "stop_loss"
-    if peak >= TRAIL_ARM_BPS and return_bps <= peak - TRAIL_DROP_BPS:
+    trail_drop_bps = (
+        TRAIL_TIGHT_DROP_BPS
+        if peak >= TRAIL_TIGHT_ARM_BPS
+        else TRAIL_DROP_BPS
+    )
+    if peak >= TRAIL_ARM_BPS and return_bps <= peak - trail_drop_bps:
         return "trailing_stop"
     if held_slots >= HARD_EXIT_SLOTS:
         return "hard_exit"
