@@ -1,27 +1,36 @@
 import os
 import sys
+from collections import deque
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bot
 
 
 LAMPORTS_PER_SOL = 1_000_000_000
-MIN_BUY_LAMPORTS = 20_000_000
+
+BASE_MIN_BUY_LAMPORTS = 20_000_000
+LOOSE_MIN_BUY_LAMPORTS = 12_000_000
 TARGET_BUY_LAMPORTS = 150_000_000
 
-ENTRY_MIN_AGE = 20
-ENTRY_MAX_AGE = 6000
-ENTRY_MIN_RESERVE = 2_500_000_000
+BASE_ENTRY_MIN_AGE = 20
+BASE_ENTRY_MAX_AGE = 6000
+BASE_ENTRY_MIN_RESERVE = 2_500_000_000
+LOOSE_ENTRY_MAX_AGE = 12_000
+LOOSE_ENTRY_MIN_RESERVE = 1_200_000_000
 ENTRY_WINDOW = 750
-ENTRY_MIN_BUYERS = 6
-ENTRY_MIN_MOMENTUM_BPS = 600
+BASE_ENTRY_MIN_BUYERS = 6
+LOOSE_ENTRY_MIN_BUYERS = 4
+BASE_ENTRY_MIN_MOMENTUM_BPS = 600
+LOOSE_ENTRY_MIN_MOMENTUM_BPS = 300
 ENTRY_MAX_MOMENTUM_BPS = 25_000
+BASE_MAX_SELL_BUY_PERCENT = 40
+LOOSE_MAX_SELL_BUY_PERCENT = 55
 ENTRY_MAX_TRADE_AGE = 120
 
-EXIT_TP_BPS = 3500
+EXIT_TP_BPS = 6000
 EXIT_SL_BPS = -1800
-TRAIL_ARM_BPS = 2500
-TRAIL_DROP_BPS = 1200
+TRAIL_ARM_BPS = 3000
+TRAIL_DROP_BPS = 1500
 TIME_STOP_SLOTS = 3600
 TIME_STOP_MIN_RETURN_BPS = 1000
 HARD_EXIT_SLOTS = 9000
@@ -32,11 +41,15 @@ SELL_SLIPPAGE_BPS = 1500
 PENDING_TIMEOUT_SLOTS = 30
 RETRY_DELAY_SLOTS = 750
 RETRY_LIMIT = 1
-PRUNE_INTERVAL_SLOTS = 512
-MINT_RETENTION_SLOTS = 12_000
+PRUNE_INTERVAL_SLOTS = 1024
+MINT_RETENTION_SLOTS = 9000
+LOOSEN_AFTER_SLOTS = 110_000
 
-# SDK-owned state.curves remains untouched; TRACKED stores strategy-only history.
 TRACKED = {}
+PREV_HELD = set()
+FIRST_SLOT = None
+LAST_PRUNE_SLOT = None
+DISTINCT_HELD = set()
 
 
 def _int(value, default=0):
@@ -71,21 +84,19 @@ def _curve_int(curve, name, default=0):
 
 
 def _new_track(mint, slot, creator="", create_token=0, create_quote=0):
-    create_token = _int(create_token)
-    create_quote = _int(create_quote)
     return {
         "mint": mint,
         "create_slot": slot,
         "creator": str(creator or ""),
-        "create_token": create_token,
-        "create_quote": create_quote,
+        "create_token": _int(create_token),
+        "create_quote": _int(create_quote),
         "last_touch_slot": slot,
         "last_trade_slot": slot,
-        "trades": [],
+        "trades": deque(),
         "buy_quote": 0,
         "sell_quote": 0,
-        "buyers": set(),
-        "sellers": set(),
+        "buyers": {},
+        "sellers": {},
         "creator_sold_slot": None,
         "attempts": 0,
         "attempted_slot": None,
@@ -97,90 +108,92 @@ def _new_track(mint, slot, creator="", create_token=0, create_quote=0):
     }
 
 
+def _count_add(counts, user):
+    if user:
+        counts[user] = counts.get(user, 0) + 1
+
+
+def _count_remove(counts, user):
+    if not user:
+        return
+    count = counts.get(user, 0)
+    if count <= 1:
+        counts.pop(user, None)
+    else:
+        counts[user] = count - 1
+
+
 def _prune_trades(track, slot):
     cutoff = slot - ENTRY_WINDOW
     trades = track["trades"]
-    if trades and trades[0][0] < cutoff:
-        kept = [trade for trade in trades if trade[0] >= cutoff]
-        track["trades"] = kept
-        track["buy_quote"] = sum(t[2] for t in kept if t[1])
-        track["sell_quote"] = sum(t[2] for t in kept if not t[1])
-        track["buyers"] = {t[3] for t in kept if t[1] and t[3]}
-        track["sellers"] = {t[3] for t in kept if not t[1] and t[3]}
-
-
-def _events(batch):
-    events = _get(batch, "events", ()) or ()
-    if isinstance(events, dict):
-        return [events]
-    try:
-        return list(events)
-    except TypeError:
-        return []
-
-
-def _event_kind(event):
-    value = _get(event, "event", "")
-    if isinstance(value, str):
-        return value
-    if value is not None:
-        return value.__class__.__name__
-    return event.__class__.__name__
+    while trades and trades[0][0] < cutoff:
+        trade_slot, is_buy, quote, user = trades.popleft()
+        if is_buy:
+            track["buy_quote"] -= quote
+            _count_remove(track["buyers"], user)
+        else:
+            track["sell_quote"] -= quote
+            _count_remove(track["sellers"], user)
 
 
 def _process_events(events, slot):
     touched = set()
     for event in events:
-        kind = _event_kind(event)
-        mint_value = _get(event, "mint")
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("event", "")
+        if not isinstance(kind, str):
+            kind = kind.__class__.__name__
+        mint_value = event.get("mint")
         if mint_value is None:
             continue
         mint = str(mint_value)
         if not mint:
             continue
 
-        track = TRACKED.get(mint)
         if "CreateEvent" in kind:
-            create_slot = _int(_get(event, "slot", slot), slot)
+            create_slot = _int(event.get("slot", slot), slot)
             TRACKED[mint] = _new_track(
                 mint,
                 create_slot,
-                _get(event, "creator", ""),
-                _get(event, "virtual_token_reserves", 0),
-                _get(event, "virtual_quote_reserves", 0),
+                event.get("creator", ""),
+                event.get("virtual_token_reserves", 0),
+                event.get("virtual_quote_reserves", 0),
             )
             touched.add(mint)
             continue
 
+        track = TRACKED.get(mint)
         if track is None:
             continue
 
-        event_slot = _int(_get(event, "slot", slot), slot)
+        event_slot = _int(event.get("slot", slot), slot)
         track["last_touch_slot"] = event_slot
         touched.add(mint)
 
         if "TradeEvent" not in kind:
             continue
 
-        is_buy_value = _get(event, "is_buy", False)
-        is_buy = is_buy_value is True or str(is_buy_value).lower() in ("1", "true", "yes")
-        quote_value = _get(event, "quote_amount")
+        is_buy_value = event.get("is_buy", False)
+        is_buy = (
+            is_buy_value is True
+            or str(is_buy_value).lower() in ("1", "true", "yes")
+        )
+        quote_value = event.get("quote_amount")
         if quote_value is None:
-            quote_value = _get(event, "sol_amount", 0)
+            quote_value = event.get("sol_amount", 0)
         quote = max(0, _int(quote_value))
-        user_value = _get(event, "user", "")
+        user_value = event.get("user", "")
         user = str(user_value) if user_value is not None else ""
 
         track["last_trade_slot"] = event_slot
         track["trades"].append((event_slot, is_buy, quote, user))
         if is_buy:
             track["buy_quote"] += quote
-            if user:
-                track["buyers"].add(user)
+            _count_add(track["buyers"], user)
         else:
             track["sell_quote"] += quote
-            if user:
-                track["sellers"].add(user)
+            _count_add(track["sellers"], user)
             if user and user == track["creator"]:
                 previous = track["creator_sold_slot"]
                 if previous is None or event_slot > previous:
@@ -216,26 +229,35 @@ def _momentum_bps(track, curve):
     if min(create_token, create_quote, token, quote) <= 0:
         return None
     den = token * create_quote
-    num = quote * create_token
-    return (num - den) * 10_000 // den if den else None
+    if den <= 0:
+        return None
+    return (quote * create_token - den) * 10_000 // den
 
 
-def _entry_score(track, curve):
+def _entry_score(track, curve, loose):
     momentum_bps = _momentum_bps(track, curve)
+    min_momentum = (
+        LOOSE_ENTRY_MIN_MOMENTUM_BPS if loose else BASE_ENTRY_MIN_MOMENTUM_BPS
+    )
+    max_sell_percent = (
+        LOOSE_MAX_SELL_BUY_PERCENT if loose else BASE_MAX_SELL_BUY_PERCENT
+    )
+    min_buyers = LOOSE_ENTRY_MIN_BUYERS if loose else BASE_ENTRY_MIN_BUYERS
+
     if momentum_bps is None:
         return None
-    if not ENTRY_MIN_MOMENTUM_BPS <= momentum_bps <= ENTRY_MAX_MOMENTUM_BPS:
+    if momentum_bps < min_momentum or momentum_bps > ENTRY_MAX_MOMENTUM_BPS:
         return None
 
     buy_quote = track["buy_quote"]
     sell_quote = track["sell_quote"]
     buyer_count = len(track["buyers"])
     seller_count = len(track["sellers"])
-    if buy_quote <= 0 or sell_quote * 100 > buy_quote * 40:
+    if buy_quote <= 0 or sell_quote * 100 > buy_quote * max_sell_percent:
         return None
     if buy_quote <= sell_quote:
         return None
-    if buyer_count < ENTRY_MIN_BUYERS or buyer_count < 2 * seller_count:
+    if buyer_count < min_buyers or buyer_count < 2 * seller_count:
         return None
 
     reserve = max(1, _curve_int(curve, "real_quote_reserves"))
@@ -290,8 +312,10 @@ def _exit_reason(track, position, curve, slot, price):
         return None
 
     price_num, price_den = price
+    if price_num <= 0 or price_den <= 0:
+        return None
+
     current_value = token_amount * price_num // price_den
-    # Approximate net liquidation value after sell fee and one transaction fee.
     net_value = current_value * 9875 // 10_000
     net_value = max(0, net_value - 105_000)
     return_bps = (net_value - cost) * 10_000 // cost
@@ -299,8 +323,8 @@ def _exit_reason(track, position, curve, slot, price):
     if track["entry_slot"] is None:
         pending_slot = track["pending_buy_slot"]
         track["entry_slot"] = pending_slot if pending_slot is not None else slot
-    held_slots = max(0, slot - track["entry_slot"])
 
+    held_slots = max(0, slot - track["entry_slot"])
     peak = track["peak_return_bps"]
     if peak is None or return_bps > peak:
         peak = return_bps
@@ -327,6 +351,7 @@ def _exit_reason(track, position, curve, slot, price):
         and track["sell_quote"] >= SELL_PRESSURE_MIN_LAMPORTS
     ):
         return "sell_pressure"
+
     return None
 
 
@@ -337,17 +362,34 @@ def _max_orders(state):
 
 
 def on_batch(state, batch):
-    slot = _slot(state, batch)
-    events = _events(batch)
+    global FIRST_SLOT, LAST_PRUNE_SLOT, PREV_HELD
+
+    slot = _int(_get(state, "slot", _get(batch, "slot", 0)))
+    if FIRST_SLOT is None:
+        FIRST_SLOT = slot
+
+    raw_events = _get(batch, "events", ()) or ()
+    if isinstance(raw_events, dict):
+        events = (raw_events,)
+    else:
+        try:
+            events = raw_events
+        except TypeError:
+            events = ()
+
     touched = _process_events(events, slot)
     positions = _positions(state)
-    pending_mints = _pending_mints(state)
-    max_orders = _max_orders(state)
-    if max_orders <= 0:
-        return []
-
-    # Record entry metadata as soon as a holding is visible and reset it when flat.
     held_mints = {str(mint) for mint in positions}
+
+    # Reset metadata only for positions that became flat since the last batch.
+    for mint in PREV_HELD - held_mints:
+        track = TRACKED.get(mint)
+        if track is not None:
+            track["entry_slot"] = None
+            track["peak_return_bps"] = None
+            track["pending_sell_slot"] = None
+
+    pending_mints = _pending_mints(state)
     for mint in held_mints:
         track = TRACKED.get(mint)
         if track is None:
@@ -355,6 +397,7 @@ def on_batch(state, batch):
             TRACKED[mint] = track
         if not track["ever_held"]:
             track["ever_held"] = True
+            DISTINCT_HELD.add(mint)
             track["entry_slot"] = (
                 track["pending_buy_slot"]
                 if track["pending_buy_slot"] is not None
@@ -363,13 +406,7 @@ def on_batch(state, batch):
             track["peak_return_bps"] = None
         track["pending_buy_slot"] = None
 
-    for mint, track in list(TRACKED.items()):
-        if mint not in held_mints and track["ever_held"]:
-            track["entry_slot"] = None
-            track["peak_return_bps"] = None
-            track["pending_sell_slot"] = None
-
-    if slot % PRUNE_INTERVAL_SLOTS == 0:
+    if LAST_PRUNE_SLOT is None or slot - LAST_PRUNE_SLOT >= PRUNE_INTERVAL_SLOTS:
         for mint, track in list(TRACKED.items()):
             if mint in touched:
                 _prune_trades(track, slot)
@@ -381,10 +418,14 @@ def on_batch(state, batch):
                 and track["pending_sell_slot"] is None
             ):
                 del TRACKED[mint]
+        LAST_PRUNE_SLOT = slot
+
+    max_orders = _max_orders(state)
+    if max_orders <= 0:
+        PREV_HELD = held_mints
+        return []
 
     orders = []
-
-    # At most five positions are held, so checking all holdings is bounded.
     for mint_value, position in sorted(positions.items(), key=lambda item: str(item[0])):
         mint = str(mint_value)
         curve = _sdk_curve(state, mint)
@@ -396,6 +437,7 @@ def on_batch(state, batch):
             track = _new_track(mint, slot)
             TRACKED[mint] = track
             track["ever_held"] = True
+            DISTINCT_HELD.add(mint)
             track["entry_slot"] = slot
             track["peak_return_bps"] = None
 
@@ -406,9 +448,12 @@ def on_batch(state, batch):
                 continue
             track["pending_sell_slot"] = None
 
+        if track["entry_slot"] is None:
+            track["entry_slot"] = slot
         reason = _exit_reason(track, position, curve, slot, _price(curve))
         if reason is None:
             continue
+
         token_amount = _position_int(position, "token_amount")
         if token_amount <= 0:
             continue
@@ -416,10 +461,12 @@ def on_batch(state, batch):
         orders.append(_order("sell", mint, token_amount, SELL_SLIPPAGE_BPS))
         track["pending_sell_slot"] = slot
         if len(orders) >= max_orders:
+            PREV_HELD = held_mints
             return orders
 
     remaining_orders = max_orders - len(orders)
     if remaining_orders <= 0:
+        PREV_HELD = held_mints
         return orders
 
     try:
@@ -428,6 +475,7 @@ def on_batch(state, batch):
         committed = len(positions)
     position_room = max(0, 5 - committed)
     if position_room <= 0:
+        PREV_HELD = held_mints
         return orders
 
     try:
@@ -435,15 +483,26 @@ def on_batch(state, batch):
     except Exception:
         free_cash = 0
 
+    loose = (
+        slot - FIRST_SLOT > LOOSEN_AFTER_SLOTS
+        and len(DISTINCT_HELD) < 20
+    )
+    min_age = BASE_ENTRY_MIN_AGE
+    max_age = LOOSE_ENTRY_MAX_AGE if loose else BASE_ENTRY_MAX_AGE
+    min_reserve = LOOSE_ENTRY_MIN_RESERVE if loose else BASE_ENTRY_MIN_RESERVE
+    min_buy = LOOSE_MIN_BUY_LAMPORTS if loose else BASE_MIN_BUY_LAMPORTS
+
     candidates = []
     for mint in touched:
         track = TRACKED.get(mint)
         if track is None or track["ever_held"] or mint in held_mints or mint in pending_mints:
             continue
+
         if track["pending_buy_slot"] is not None:
             if slot - track["pending_buy_slot"] <= PENDING_TIMEOUT_SLOTS:
                 continue
             track["pending_buy_slot"] = None
+
         if track["attempted_slot"] is not None:
             if track["attempts"] > RETRY_LIMIT:
                 continue
@@ -456,20 +515,17 @@ def on_batch(state, batch):
 
         created_slot = _curve_int(curve, "created_slot", track["create_slot"])
         age = slot - created_slot
-        if age < ENTRY_MIN_AGE or age > ENTRY_MAX_AGE:
+        if age < min_age or age > max_age:
             continue
-        if _curve_int(curve, "real_quote_reserves") < ENTRY_MIN_RESERVE:
+        if _curve_int(curve, "real_quote_reserves") < min_reserve:
             continue
         if slot - track["last_trade_slot"] > ENTRY_MAX_TRADE_AGE:
             continue
-        if (
-            track["creator_sold_slot"] is not None
-            and track["creator_sold_slot"] <= slot
-        ):
+        if track["creator_sold_slot"] is not None:
             continue
 
         _prune_trades(track, slot)
-        score = _entry_score(track, curve)
+        score = _entry_score(track, curve, loose)
         if score is not None:
             candidates.append((score, mint))
 
@@ -482,7 +538,7 @@ def on_batch(state, batch):
         curve = _sdk_curve(state, mint)
         if curve is None or _state_complete(curve):
             continue
-        if _curve_int(curve, "real_quote_reserves") < ENTRY_MIN_RESERVE:
+        if _curve_int(curve, "real_quote_reserves") < min_reserve:
             continue
 
         try:
@@ -491,7 +547,7 @@ def on_batch(state, batch):
             max_buy = 0
 
         target = min(TARGET_BUY_LAMPORTS, max_buy * 70 // 100, free_cash)
-        if target < MIN_BUY_LAMPORTS:
+        if target < min_buy:
             continue
 
         try:
@@ -511,6 +567,7 @@ def on_batch(state, batch):
         remaining_orders -= 1
         buys_made += 1
 
+    PREV_HELD = held_mints
     return orders
 
 
